@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>3D 登山ルートマップ - 高尾山深緑シミュレーション</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #475569; touch-action: none; font-family: 'Helvetica Neue', Arial, 'Hiragino Kaku Gothic ProN', 'Hiragino Sans', Meiryo, sans-serif; }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 0; }
+        .scrollbar-hide::-webkit-scrollbar { display: none; }
+        .scrollbar-hide { -ms-overflow-style: none; scrollbar-width: none; }
+
+        .spot-label {
+            position: absolute;
+            transform: translate(-50%, -50%);
+            transition: opacity 0.3s ease, transform 0.1s ease-out;
+            pointer-events: auto;
+            cursor: pointer;
+            z-index: 5;
+        }
+    </style>
+</head>
+<body class="antialiased text-gray-800">
+
+    <div id="canvas-container"></div>
+    <div id="labels-container" class="absolute inset-0 pointer-events-none overflow-hidden z-10"></div>
+
+    <!-- UI Overlay -->
+    <div class="absolute inset-0 pointer-events-none flex flex-col justify-between p-2 md:p-4 z-20">
+        <div class="flex flex-col gap-2">
+            <!-- Weather Status -->
+            <div id="weather-status" class="pointer-events-auto backdrop-blur-md bg-white/80 p-3 rounded-xl shadow-lg border border-white/50 w-full max-sm:w-full max-w-sm flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3">
+                    <div id="weather-icon-bg" class="p-2 bg-blue-100 rounded-lg text-blue-600 transition-colors duration-500">
+                        <i id="weather-icon" data-lucide="sun" class="w-5 h-5 md:w-6 md:h-6"></i>
+                    </div>
+                    <div>
+                        <div id="weather-label" class="text-xs font-black uppercase tracking-widest text-slate-500">Current Weather</div>
+                        <h1 id="weather-text" class="text-base md:text-lg font-black text-gray-800 leading-tight">快晴</h1>
+                    </div>
+                </div>
+                <div class="text-right">
+                    <div id="gear-info" class="text-[10px] font-bold text-slate-500 bg-blue-50 px-2 py-0.5 rounded-full mb-1">通常装備</div>
+                    <div id="precip-prob" class="text-sm font-black text-blue-600">降水 0%</div>
+                </div>
+            </div>
+
+            <!-- GPX Upload -->
+            <div class="pointer-events-auto flex gap-2">
+                <input type="file" id="gpx-input" accept=".gpx" class="hidden" onchange="handleGPXUpload(event)">
+                <button onclick="document.getElementById('gpx-input').click()" class="bg-slate-800 text-white font-bold py-2 px-4 rounded-xl shadow-lg flex items-center gap-2 text-xs hover:bg-slate-700 transition-all text-nowrap">
+                    <i data-lucide="map" class="w-4 h-4"></i>
+                    ルート読込
+                </button>
+            </div>
+        </div>
+
+        <!-- Spot List -->
+        <div class="pointer-events-auto w-full overflow-x-auto scrollbar-hide pb-1 mt-auto">
+            <div id="spot-list-container" class="flex flex-row gap-2 w-max px-2 md:px-0 mx-auto md:mx-0"></div>
+        </div>
+    </div>
+
+    <div id="loading" class="absolute inset-0 bg-slate-100/90 backdrop-blur-md z-50 flex flex-col items-center justify-center transition-opacity duration-500 opacity-0 pointer-events-none">
+        <i data-lucide="refresh-cw" class="w-12 h-12 text-slate-400 animate-spin mb-4"></i>
+        <h2 class="text-xl font-bold text-slate-800">データを読み込み中...</h2>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+
+    <script>
+        lucide.createIcons();
+
+        // Constants
+        const TERRAIN_SIZE_GRID = 128; 
+        const LIFT_SPEED = 0.0015; 
+        const BOARDING_RANGE = 0.02; 
+        const EXIT_RANGE = 0.98;    
+
+        // State
+        let scene, camera, renderer, controls;
+        let terrainMesh, routeLine, instancedSugi, baseMesh;
+        let rainParticles, rainCount = 6000;
+        let pollenParticles, pollenCount = 8000;
+        let hikers = []; 
+        let liftGroup, upChairs = [], downChairs = [];
+        let ambientLight, dirLight;
+        
+        const parsedTerrain = []; 
+        let spots = []; 
+        let currentGpxData = null; 
+
+        // Weather System
+        let currentWeather = 'sunny';
+        let weatherTick = 0;
+
+        const animState = {
+            isMoving: false, targetPos: new THREE.Vector3(), targetLookAt: new THREE.Vector3(),
+            progress: 0, startPos: new THREE.Vector3(), startLookAt: new THREE.Vector3()
+        };
+
+        window.onload = function() {
+            generateDummyTerrain();
+            init3D();
+            updateUI();
+            animate();
+        };
+
+        function generateDummyTerrain() {
+            parsedTerrain.length = 0;
+            for (let py = 0; py < TERRAIN_SIZE_GRID; py++) {
+                const row = [];
+                for (let px = 0; px < TERRAIN_SIZE_GRID; px++) {
+                    const wx = (px / (TERRAIN_SIZE_GRID - 1)) * 120 - 60;
+                    const wy = (py / (TERRAIN_SIZE_GRID - 1)) * 120 - 60;
+                    let ele = Math.max(0, 10 - Math.sqrt(wx*wx + wy*wy) * 0.15);
+                    row.push(Math.max(0, ele));
+                }
+                parsedTerrain.push(row);
+            }
+            spots = [{ name: '準備完了', x: 0, y: 0, desc: 'GPXを読み込むと開始します。', icon: 'cloud-sun', color: 'bg-slate-600', iconColor: 'text-slate-600' }];
+        }
+
+        function handleGPXUpload(event) {
+            const file = event.target.files[0];
+            if (!file) return;
+            const loader = document.getElementById('loading');
+            loader.style.opacity = '1'; loader.style.pointerEvents = 'auto';
+            
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                setTimeout(() => {
+                    processGPXData(e.target.result);
+                    loader.style.opacity = '0'; loader.style.pointerEvents = 'none';
+                }, 1000);
+            };
+            reader.readAsText(file);
+        }
+
+        function processGPXData(xmlText) {
+            const parser = new DOMParser();
+            const xmlDoc = parser.parseFromString(xmlText, "text/xml");
+            const trkpts = Array.from(xmlDoc.getElementsByTagName("trkpt"));
+            if (trkpts.length === 0) return;
+
+            let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity, minEle = Infinity, maxEle = -Infinity;
+            const points = [];
+            for (const pt of trkpts) {
+                const lat = parseFloat(pt.getAttribute("lat")), lon = parseFloat(pt.getAttribute("lon"));
+                const ele = pt.getElementsByTagName("ele")[0] ? parseFloat(pt.getElementsByTagName("ele")[0].textContent) : 0;
+                if (lat < minLat) minLat = lat; if (lat > maxLat) maxLat = lat;
+                if (lon < minLon) minLon = lon; if (lon > maxLon) maxLon = lon;
+                if (ele < minEle) minEle = ele; if (ele > maxEle) maxEle = ele;
+                points.push({ lat, lon, ele });
+            }
+
+            const scale = 110 / Math.max(maxLat - minLat, maxLon - minLon); 
+            const eleScale = (maxEle - minEle) > 0 ? 30 / (maxEle - minEle) : 1;
+
+            const normalizedPoints = points.map(pt => ({
+                x: (pt.lon - (minLon + maxLon)/2) * scale,
+                y: (pt.lat - (minLat + maxLat)/2) * scale,
+                z: (pt.ele - minEle) * eleScale,
+                rawEle: Math.round(pt.ele)
+            }));
+
+            const startPt = normalizedPoints[0];
+            let liftEndIdx = normalizedPoints.findIndex(p => p.z - startPt.z > 10);
+            if (liftEndIdx === -1) liftEndIdx = Math.min(30, normalizedPoints.length - 1);
+            let liftEndPt = normalizedPoints[liftEndIdx];
+
+            currentGpxData = { 
+                points: normalizedPoints, 
+                maxElePt: normalizedPoints.reduce((a,b)=>a.z>b.z?a:b), 
+                startPt: startPt,
+                liftStart: startPt,
+                liftEnd: liftEndPt,
+                liftEndIdx: liftEndIdx
+            };
+
+            setWeather('sunny'); 
+            buildTerrainFromGPX();
+            generateSpotsFromGPX();
+            rebuildScene();
+            initLift(); 
+            initHikers(); 
+            updateUI();
+        }
+
+        function setWeather(type) {
+            currentWeather = type;
+            const icon = document.getElementById('weather-icon');
+            const bg = document.getElementById('weather-icon-bg');
+            const text = document.getElementById('weather-text');
+            const precip = document.getElementById('precip-prob');
+            const gear = document.getElementById('gear-info');
+
+            if (type === 'rainy') {
+                icon.setAttribute('data-lucide', 'cloud-lightning');
+                bg.className = 'p-2 bg-blue-100 text-blue-600 rounded-lg';
+                text.innerText = '雨：雷雨の予報';
+                precip.innerText = '降水 90%';
+                gear.innerText = 'レインコート着用';
+                gear.className = 'text-[10px] font-bold text-blue-500 bg-blue-50 px-2 py-0.5 rounded-full mb-1';
+                if(rainParticles) rainParticles.visible = true;
+                if(pollenParticles) pollenParticles.visible = false;
+                scene.fog.density = 0.015;
+            } else if (type === 'cloudy') {
+                icon.setAttribute('data-lucide', 'cloud');
+                bg.className = 'p-2 bg-slate-100 text-slate-500 rounded-lg';
+                text.innerText = '曇：視界不良';
+                precip.innerText = '降水 30%';
+                gear.innerText = 'デフォルト登山服';
+                gear.className = 'text-[10px] font-bold text-slate-500 bg-slate-50 px-2 py-0.5 rounded-full mb-1';
+                if(rainParticles) rainParticles.visible = false;
+                if(pollenParticles) pollenParticles.visible = false;
+                scene.fog.density = 0.03;
+            } else {
+                icon.setAttribute('data-lucide', 'sun');
+                bg.className = 'p-2 bg-orange-100 text-orange-500 rounded-lg';
+                text.innerText = '快晴：登山日和';
+                precip.innerText = '降水 0%';
+                gear.innerText = '花粉対策マスク着用';
+                gear.className = 'text-[10px] font-bold text-orange-500 bg-orange-50 px-2 py-0.5 rounded-full mb-1';
+                if(rainParticles) rainParticles.visible = false;
+                if(pollenParticles) pollenParticles.visible = true;
+                scene.fog.density = 0.005;
+            }
+            lucide.createIcons();
+            applyWeatherVisuals();
+            updateHikerOutfits();
+        }
+
+        function updateHikerOutfits() {
+            hikers.forEach(h => {
+                if (currentWeather === 'rainy') {
+                    h.mesh.material.color.set(h.raincoatColor);
+                    h.mask.visible = false;
+                } else if (currentWeather === 'sunny') {
+                    h.mesh.material.color.set(0x334155); 
+                    h.mask.visible = true;
+                } else {
+                    h.mesh.material.color.set(0x334155);
+                    h.mask.visible = false;
+                }
+            });
+        }
+
+        function initHikers() {
+            if (!currentGpxData) return;
+            hikers.forEach(h => {
+                if(h.group.parent) scene.remove(h.group);
+            });
+            hikers = [];
+
+            const hikerCount = 15; 
+            const raincoatColors = [0xef4444, 0x3b82f6, 0xfacc15, 0x10b981, 0xa855f7, 0xf97316];
+
+            for (let i = 0; i < hikerCount; i++) {
+                const group = new THREE.Group();
+                const geo = new THREE.CylinderGeometry(0.3, 0.3, 1.2, 8);
+                const mat = new THREE.MeshStandardMaterial({ roughness: 0.7 });
+                const mesh = new THREE.Mesh(geo, mat);
+                mesh.castShadow = true;
+                group.add(mesh);
+
+                const maskGeo = new THREE.PlaneGeometry(0.35, 0.2);
+                const maskMat = new THREE.MeshStandardMaterial({ color: 0xffffff, side: THREE.DoubleSide });
+                const mask = new THREE.Mesh(maskGeo, maskMat);
+                mask.position.set(0, 0.4, 0.31);
+                mask.visible = false;
+                group.add(mask);
+                
+                const hiker = {
+                    group: group,
+                    mesh: mesh,
+                    mask: mask,
+                    initialPlan: Math.random() > 0.3 ? 'lift' : 'walk', 
+                    progress: Math.random(), 
+                    speed: 0.0002 + Math.random() * 0.0004,
+                    raincoatColor: raincoatColors[i % raincoatColors.length],
+                    currentChair: null,
+                    isRiding: false,
+                    hasReachedSummit: false,
+                    isResting: false,       // 休憩中フラグ
+                    restRemaining: 0,       // 残りの休憩時間（秒）
+                    wantsToLiftDown: Math.random() > 0.5,
+                    isGivingUp: Math.random() < 0.1,    
+                    giveUpPoint: 0.2 + Math.random() * 0.2 
+                };
+                hikers.push(hiker);
+                scene.add(group);
+            }
+            updateHikerOutfits();
+        }
+
+        function createChair() {
+            const chairGroup = new THREE.Group();
+            const chair = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.2, 0.8), new THREE.MeshStandardMaterial({ color: 0xef4444 }));
+            const back = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.8, 0.1), new THREE.MeshStandardMaterial({ color: 0xef4444 }));
+            back.position.set(0, 0.4, -0.4);
+            const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 2.5), new THREE.MeshStandardMaterial({ color: 0x333333 }));
+            rod.position.y = 1.25;
+            chairGroup.add(chair);
+            chairGroup.add(back);
+            chairGroup.add(rod);
+            return chairGroup;
+        }
+
+        function initLift() {
+            if (liftGroup) scene.remove(liftGroup);
+            if (!currentGpxData) return;
+
+            liftGroup = new THREE.Group();
+            const start = currentGpxData.liftStart;
+            const end = currentGpxData.liftEnd;
+            const startV = new THREE.Vector3(start.x, start.z + 5, -start.y);
+            const endV = new THREE.Vector3(end.x, end.z + 5, -end.y);
+
+            const offsetDist = 1.5;
+            const dir = new THREE.Vector3().subVectors(endV, startV).normalize();
+            const normal = new THREE.Vector3(-dir.z, 0, dir.x).normalize().multiplyScalar(offsetDist);
+
+            const upStart = startV.clone().add(normal);
+            const upEnd = endV.clone().add(normal);
+            const downStart = startV.clone().sub(normal);
+            const downEnd = endV.clone().sub(normal);
+
+            const poleGeo = new THREE.CylinderGeometry(0.2, 0.3, 10);
+            const poleMat = new THREE.MeshStandardMaterial({ color: 0x64748b });
+            [startV, endV].forEach(v => {
+                const pole = new THREE.Mesh(poleGeo, poleMat);
+                pole.position.set(v.x, v.y - 5, v.z);
+                liftGroup.add(pole);
+            });
+
+            upChairs = [];
+            for (let i = 0; i < 8; i++) {
+                const chairMesh = createChair();
+                liftGroup.add(chairMesh);
+                upChairs.push({ id: `up-${i}`, mesh: chairMesh, progress: i * (1/8), start: upStart, end: upEnd, dir: dir, occupied: false });
+            }
+
+            downChairs = [];
+            for (let i = 0; i < 8; i++) {
+                const chairMesh = createChair();
+                liftGroup.add(chairMesh);
+                downChairs.push({ id: `down-${i}`, mesh: chairMesh, progress: i * (1/8), start: downEnd, end: downStart, dir: dir.clone().negate(), occupied: false });
+            }
+
+            scene.add(liftGroup);
+        }
+
+        function applyWeatherVisuals() {
+            if (!ambientLight) return;
+            if (currentWeather === 'rainy') {
+                ambientLight.intensity = 0.5;
+                dirLight.intensity = 0.3;
+                scene.background = new THREE.Color(0x475569);
+            } else if (currentWeather === 'cloudy') {
+                ambientLight.intensity = 0.7;
+                dirLight.intensity = 0.2;
+                scene.background = new THREE.Color(0x94a3b8);
+            } else {
+                ambientLight.intensity = 0.9;
+                dirLight.intensity = 0.8;
+                scene.background = new THREE.Color(0x7dd3fc);
+            }
+        }
+
+        function buildTerrainFromGPX() {
+            const points = currentGpxData.points;
+            const samplePoints = points.filter((_, i) => i % 5 === 0);
+            parsedTerrain.length = 0;
+            for (let py = 0; py < TERRAIN_SIZE_GRID; py++) {
+                const row = [];
+                for (let px = 0; px < TERRAIN_SIZE_GRID; px++) {
+                    const wx = (px / (TERRAIN_SIZE_GRID - 1)) * 120 - 60, wy = (py / (TERRAIN_SIZE_GRID - 1)) * 120 - 60;
+                    let minD = Infinity; let nearestPt = null;
+                    for (const pt of samplePoints) {
+                        const d = (wx - pt.x)**2 + (wy - pt.y)**2;
+                        if (d < minD) { minD = d; nearestPt = pt; }
+                    }
+                    const dist = Math.sqrt(minD);
+                    let baseEle = nearestPt ? nearestPt.z : 0;
+                    const cliffFactor = (Math.sin(wx * 0.1) + Math.cos(wy * 0.1)) > 0 ? 1.5 : 0.6;
+                    const power = cliffFactor > 1.0 ? 1.4 : 1.0; 
+                    let ele = Math.max(0, baseEle - Math.pow(dist, power) * cliffFactor);
+                    row.push(ele);
+                }
+                parsedTerrain.push(row);
+            }
+        }
+
+        function generateSpotsFromGPX() {
+            spots = [
+                { name: '山麓駅', x: currentGpxData.liftStart.x, y: currentGpxData.liftStart.y, desc: 'リフト乗り場', icon: 'map-pin', color: 'bg-green-600', iconColor: 'text-green-600' },
+                { name: '山頂駅', x: currentGpxData.liftEnd.x, y: currentGpxData.liftEnd.y, desc: 'リフト降り場', icon: 'map-pin', color: 'bg-blue-600', iconColor: 'text-blue-600' },
+                { name: '山頂', x: currentGpxData.maxElePt.x, y: currentGpxData.maxElePt.y, desc: `最高地点 ${currentGpxData.maxElePt.rawEle}m`, icon: 'mountain', color: 'bg-slate-800', iconColor: 'text-slate-800' }
+            ];
+        }
+
+        function getElevation(x, y) {
+            if (parsedTerrain.length === 0) return 0;
+            const px = Math.round(((x + 60) / 120) * (TERRAIN_SIZE_GRID - 1));
+            const py = Math.round(((y + 60) / 120) * (TERRAIN_SIZE_GRID - 1));
+            if (py < 0 || py >= TERRAIN_SIZE_GRID || px < 0 || px >= TERRAIN_SIZE_GRID) return 0;
+            return parsedTerrain[py][px];
+        }
+
+        function init3D() {
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x94a3b8);
+            scene.fog = new THREE.FogExp2(0x94a3b8, 0.01);
+
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(40, 60, 60);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.shadowMap.enabled = true;
+            container.appendChild(renderer.domElement);
+
+            controls = new THREE.OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+
+            ambientLight = new THREE.AmbientLight(0xffffff, 0.7); scene.add(ambientLight);
+            dirLight = new THREE.DirectionalLight(0xffffff, 0.5);
+            dirLight.position.set(50, 100, 50); dirLight.castShadow = true;
+            scene.add(dirLight);
+
+            createTerrain();
+            generateForest();
+            initRain();
+            initPollen(); 
+            setupLabels();
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        function createTerrain() {
+            const size = 120, segments = TERRAIN_SIZE_GRID; 
+            const geometry = new THREE.PlaneGeometry(size, size, segments, segments);
+            const posAttr = geometry.attributes.position;
+            const colors = [];
+            const grass = new THREE.Color(0x34491a); 
+            const rock = new THREE.Color(0x6b665c);  
+            const rockDark = new THREE.Color(0x3d3a33); 
+
+            for (let i = 0; i < posAttr.count; i++) {
+                const x = posAttr.getX(i), y = posAttr.getY(i), z = getElevation(x, y);
+                posAttr.setZ(i, z);
+            }
+            geometry.computeVertexNormals();
+            const normAttr = geometry.attributes.normal;
+
+            for (let i = 0; i < posAttr.count; i++) {
+                const nz = normAttr.getZ(i); 
+                const z = posAttr.getZ(i);
+                let mixColor;
+                if (nz < 0.75) {
+                    const rockMix = Math.max(0, (nz - 0.4) / 0.35);
+                    mixColor = rockDark.clone().lerp(rock, rockMix);
+                } else {
+                    const grassMix = Math.max(0, (nz - 0.75) / 0.25);
+                    mixColor = rock.clone().lerp(grass, grassMix);
+                }
+                mixColor.multiplyScalar(0.9 + (z/60) * 0.2);
+                colors.push(mixColor.r, mixColor.g, mixColor.b);
+            }
+
+            geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+            terrainMesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }));
+            terrainMesh.rotation.x = -Math.PI / 2;
+            terrainMesh.receiveShadow = true;
+            scene.add(terrainMesh);
+
+            baseMesh = new THREE.Mesh(new THREE.CylinderGeometry(size*0.7, size*0.7, 10, 6), new THREE.MeshStandardMaterial({ color: 0x1e293b }));
+            baseMesh.position.y = -5;
+            scene.add(baseMesh);
+        }
+
+        function initRain() {
+            const rainGeo = new THREE.BufferGeometry();
+            const positions = new Float32Array(rainCount * 3);
+            for (let i = 0; i < rainCount; i++) {
+                positions[i*3] = (Math.random()-0.5)*150; positions[i*3+1] = Math.random()*100; positions[i*3+2] = (Math.random()-0.5)*150;
+            }
+            rainGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            rainParticles = new THREE.Points(rainGeo, new THREE.PointsMaterial({ color: 0xcccccc, size: 0.1, transparent: true, opacity: 0.4 }));
+            scene.add(rainParticles);
+        }
+
+        function initPollen() {
+            const pollenGeo = new THREE.BufferGeometry();
+            const positions = new Float32Array(pollenCount * 3);
+            for (let i = 0; i < pollenCount; i++) {
+                positions[i*3] = (Math.random()-0.5)*150; 
+                positions[i*3+1] = Math.random()*40; 
+                positions[i*3+2] = (Math.random()-0.5)*150;
+            }
+            pollenGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            pollenParticles = new THREE.Points(pollenGeo, new THREE.PointsMaterial({ color: 0xd9f99d, size: 0.15, transparent: true, opacity: 0.6 }));
+            scene.add(pollenParticles);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            weatherTick++;
+            
+            if (weatherTick % 1200 === 0) {
+                const types = ['sunny', 'cloudy', 'rainy'];
+                setWeather(types[Math.floor(Math.random() * types.length)]);
+            }
+
+            if (currentWeather === 'rainy' && rainParticles.visible) {
+                const pos = rainParticles.geometry.attributes.position.array;
+                for(let i=0; i<rainCount; i++) {
+                    pos[i*3+1] -= 2; if(pos[i*3+1] < 0) pos[i*3+1] = 100;
+                }
+                rainParticles.geometry.attributes.position.needsUpdate = true;
+            }
+
+            [...upChairs, ...downChairs].forEach(c => {
+                c.progress += LIFT_SPEED; 
+                if (c.progress >= 1.0) {
+                    c.progress = 0;
+                    c.occupied = false; 
+                }
+                c.mesh.position.lerpVectors(c.start, c.end, c.progress);
+                c.mesh.position.y -= 2.5; 
+                c.mesh.lookAt(c.mesh.position.clone().add(c.dir));
+            });
+
+            if (currentGpxData) {
+                const pts = currentGpxData.points;
+                const totalPts = pts.length;
+                const liftEndIdx = currentGpxData.liftEndIdx;
+
+                hikers.forEach(h => {
+                    // 休憩中の処理
+                    if (h.isResting) {
+                        h.restRemaining -= 0.016; // 約60fps想定で減算
+                        if (h.restRemaining <= 0) {
+                            h.isResting = false;
+                            h.progress += h.speed; // 休憩明けに一歩進む
+                        }
+                        return; // 休憩中なら以下の移動処理をスキップ
+                    }
+
+                    h.progress += h.speed;
+
+                    // 一周（ゴール）した時の初期化
+                    if (h.progress >= 1) {
+                        h.progress = 0;
+                        h.isRiding = false;
+                        h.hasReachedSummit = false;
+                        h.isResting = false;
+                        h.initialPlan = Math.random() > 0.4 ? 'lift' : 'walk';
+                        h.wantsToLiftDown = Math.random() > 0.5;
+                        h.isGivingUp = Math.random() < 0.15;
+                        h.giveUpPoint = 0.1 + Math.random() * 0.3;
+                        if(h.currentChair) h.currentChair.occupied = false;
+                        h.currentChair = null;
+                    }
+
+                    if (!h.hasReachedSummit && h.isGivingUp && h.progress > h.giveUpPoint && h.progress < 0.5) {
+                        h.progress = 0.5;
+                    }
+
+                    const isUphill = h.progress < 0.5;
+                    const t = isUphill ? (h.progress * 2) : ((h.progress - 0.5) * 2);
+
+                    if (isUphill) {
+                        if (h.initialPlan === 'lift') {
+                            if (h.isRiding && h.currentChair) {
+                                h.group.position.copy(h.currentChair.mesh.position).add(new THREE.Vector3(0, 0.5, 0));
+                                h.group.rotation.copy(h.currentChair.mesh.rotation);
+                                if (h.currentChair.progress > EXIT_RANGE) {
+                                    h.isRiding = false;
+                                    h.currentChair.occupied = false;
+                                    h.currentChair = null;
+                                }
+                            } else {
+                                if (t < 0.2) {
+                                    const chair = upChairs.find(c => !c.occupied && c.progress < BOARDING_RANGE);
+                                    if (chair) {
+                                        h.isRiding = true; h.currentChair = chair; chair.occupied = true;
+                                    } else {
+                                        const p = pts[0];
+                                        h.group.position.set(p.x, p.z + 0.6, -p.y);
+                                    }
+                                } else {
+                                    const walkT = (t - 0.2) / 0.8;
+                                    const idx = Math.floor(liftEndIdx + walkT * (totalPts - 1 - liftEndIdx));
+                                    const p = pts[idx];
+                                    h.group.position.set(p.x, p.z + 0.6, -p.y);
+                                    if(idx < totalPts - 1) h.group.lookAt(pts[idx+1].x, pts[idx+1].z+0.6, -pts[idx+1].y);
+                                    
+                                    // 山頂到達
+                                    if (walkT > 0.99 && !h.hasReachedSummit) {
+                                        h.hasReachedSummit = true;
+                                        h.isResting = true;
+                                        h.restRemaining = Math.random() * 3.0; // 0~3s休憩
+                                    }
+                                }
+                            }
+                        } else {
+                            const idx = Math.floor(t * (totalPts - 1));
+                            const p = pts[idx];
+                            h.group.position.set(p.x, p.z + 0.6, -p.y);
+                            if (idx < totalPts - 1) h.group.lookAt(pts[idx+1].x, pts[idx+1].z + 0.6, -pts[idx+1].y);
+                            
+                            // 山頂到達
+                            if (t > 0.99 && !h.hasReachedSummit) {
+                                h.hasReachedSummit = true;
+                                h.isResting = true;
+                                h.restRemaining = Math.random() * 3.0; // 0~3s休憩
+                            }
+                        }
+                    } else {
+                        // 復路
+                        if (h.wantsToLiftDown) {
+                            if (h.isRiding && h.currentChair) {
+                                h.group.position.copy(h.currentChair.mesh.position).add(new THREE.Vector3(0, 0.5, 0));
+                                h.group.rotation.copy(h.currentChair.mesh.rotation);
+                                if (h.currentChair.progress > EXIT_RANGE) {
+                                    h.isRiding = false; h.currentChair.occupied = false; h.currentChair = null;
+                                }
+                            } else {
+                                if (t < 0.6) {
+                                    const walkT = t / 0.6;
+                                    const startIdx = h.hasReachedSummit ? totalPts - 1 : Math.floor((1 - h.giveUpPoint*2) * (totalPts - 1));
+                                    const idx = Math.floor(startIdx - walkT * (startIdx - liftEndIdx));
+                                    const p = pts[Math.max(0, idx)];
+                                    h.group.position.set(p.x, p.z + 0.6, -p.y);
+                                    if (idx > 0) h.group.lookAt(pts[idx-1].x, pts[idx-1].z + 0.6, -pts[idx-1].y);
+                                } else {
+                                    const chair = downChairs.find(c => !c.occupied && c.progress < BOARDING_RANGE);
+                                    if (chair) {
+                                        h.isRiding = true; h.currentChair = chair; chair.occupied = true;
+                                    } else {
+                                        const p = pts[liftEndIdx];
+                                        h.group.position.set(p.x, p.z + 0.6, -p.y);
+                                    }
+                                }
+                            }
+                        } else {
+                            const idx = Math.floor((1 - t) * (totalPts - 1));
+                            const p = pts[Math.max(0, idx)];
+                            h.group.position.set(p.x, p.z + 0.6, -p.y);
+                            if (idx > 0) h.group.lookAt(pts[idx-1].x, pts[idx-1].z + 0.6, -pts[idx-1].y);
+                        }
+                    }
+                });
+            }
+
+            if (animState.isMoving) {
+                animState.progress += 0.02;
+                if (animState.progress >= 1) { animState.progress = 1; animState.isMoving = false; }
+                camera.position.lerpVectors(animState.startPos, animState.targetPos, animState.progress);
+                controls.target.lerpVectors(animState.startLookAt, animState.targetLookAt, animState.progress);
+            }
+
+            controls.update();
+            renderer.render(scene, camera);
+            updateLabels();
+        }
+
+        function setupLabels() {
+            const container = document.getElementById('labels-container');
+            container.innerHTML = '';
+            spots.forEach((spot, i) => {
+                const elevation = getElevation(spot.x, spot.y);
+                spot.worldPos = new THREE.Vector3(spot.x, elevation, -spot.y);
+                const el = document.createElement('div');
+                el.className = 'spot-label';
+                el.innerHTML = `<div class="${spot.color} w-8 h-8 rounded-full border-2 border-white shadow-xl flex items-center justify-center text-white cursor-pointer hover:scale-125 transition-transform"><i data-lucide="${spot.icon}" class="w-4 h-4"></i></div>`;
+                el.onclick = () => flyToSpot(i);
+                container.appendChild(el);
+                spot.element = el;
+            });
+            lucide.createIcons();
+        }
+
+        function updateLabels() {
+            const tempV = new THREE.Vector3();
+            spots.forEach(spot => {
+                if (!spot.element) return;
+                tempV.copy(spot.worldPos).project(camera);
+                const x = (tempV.x * .5 + .5) * window.innerWidth, y = (tempV.y * -.5 + .5) * window.innerHeight;
+                spot.element.style.transform = `translate(-50%, -50%) translate(${x}px,${y}px)`;
+                spot.element.style.opacity = tempV.z > 1 ? '0' : '1';
+            });
+        }
+
+        function flyToSpot(index) {
+            const spot = spots[index];
+            animState.isMoving = true; animState.progress = 0;
+            animState.startPos.copy(camera.position); animState.startLookAt.copy(controls.target);
+            animState.targetLookAt.copy(spot.worldPos);
+            animState.targetPos.copy(spot.worldPos).add(new THREE.Vector3(30, 20, 30));
+        }
+
+        function updateUI() {
+            const container = document.getElementById('spot-list-container');
+            container.innerHTML = '';
+            spots.forEach((spot, i) => {
+                const btn = document.createElement('button');
+                btn.className = 'flex-none w-48 bg-white/80 p-3 rounded-xl shadow-md border border-white/50 text-left hover:bg-white transition-all';
+                btn.onclick = () => flyToSpot(i);
+                btn.innerHTML = `<h3 class="font-bold text-xs flex items-center gap-2"><i data-lucide="${spot.icon}" class="w-3 h-3"></i>${spot.name}</h3><p class="text-[10px] text-slate-500">${spot.desc}</p>`;
+                container.appendChild(btn);
+            });
+            lucide.createIcons();
+        }
+
+        function generateForest() {
+            if(instancedSugi) scene.remove(instancedSugi);
+            const count = 4000;
+            const treeMat = new THREE.MeshStandardMaterial({ 
+                vertexColors: true, 
+                roughness: 0.8,
+                color: 0xffffff 
+            });
+            instancedSugi = new THREE.InstancedMesh(new THREE.ConeGeometry(0.5, 3, 4), treeMat, count);
+            const forestColors = [
+                new THREE.Color(0x064e3b), 
+                new THREE.Color(0x14532d), 
+                new THREE.Color(0x166534), 
+                new THREE.Color(0x15803d), 
+                new THREE.Color(0x1e3a1e)  
+            ];
+            const dummy = new THREE.Object3D();
+            for(let i=0; i<count; i++) {
+                const x = (Math.random()-0.5)*115, y = (Math.random()-0.5)*115;
+                const z = getElevation(x, y);
+                if(z > 0.5) {
+                    dummy.position.set(x, z + 1.2, -y);
+                    dummy.rotation.y = Math.random() * Math.PI;
+                    dummy.scale.setScalar(0.4 + Math.random() * 0.7);
+                    dummy.updateMatrix();
+                    instancedSugi.setMatrixAt(i, dummy.matrix);
+                    const col = forestColors[Math.floor(Math.random() * forestColors.length)];
+                    instancedSugi.setColorAt(i, col);
+                } else {
+                    dummy.scale.setScalar(0);
+                    dummy.updateMatrix();
+                    instancedSugi.setMatrixAt(i, dummy.matrix);
+                }
+            }
+            if (instancedSugi.instanceColor) instancedSugi.instanceColor.needsUpdate = true;
+            scene.add(instancedSugi);
+        }
+
+        function rebuildScene() {
+            [terrainMesh, baseMesh, instancedSugi, routeLine, liftGroup].forEach(m => m && scene.remove(m));
+            createTerrain(); generateForest(); setupLabels();
+            if(currentGpxData) {
+                routeLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(currentGpxData.points.map(p=>new THREE.Vector3(p.x, p.z+0.2, -p.y))), new THREE.LineBasicMaterial({color:0x3b82f6, transparent: true, opacity: 0.6}));
+                scene.add(routeLine);
+            }
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+</html>
